@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""The cat who definitely didn't do it.
+"""One image: an orange cat beside a shredded sofa.
 
-Pure Python standard library only. Draws a 1200x900 PNG with a
-hand-written pixel buffer and PNG encoder (zlib + struct CRC).
-An orange cat sits innocently beside a scratched sofa, cotton everywhere.
+The cat definitely didn't touch the sofa.
+
+Pure Python standard library only. A small RGB pixel buffer is drawn
+with hand-written primitives (rectangles, ellipses, polygons, thick
+lines) and encoded as a 1200x900 PNG with zlib + struct CRC chunks.
+No PIL, no numpy, no third-party packages.
 """
+
 import math
 import os
 import random
@@ -12,306 +16,317 @@ import struct
 import zlib
 from pathlib import Path
 
-W, H = 1200, 900
-random.seed(20261230)
-
-# ---------- pixel buffer ----------
-buf = bytearray(W * H * 3)
+W = 1200
+H = 900
 
 
-def put(x, y, color):
-    if 0 <= x < W and 0 <= y < H:
-        i = (y * W + x) * 3
-        buf[i], buf[i + 1], buf[i + 2] = color
+class Canvas:
+    """A tiny RGB frame buffer with simple drawing primitives."""
+
+    def __init__(self, width, height, colour):
+        self.w = width
+        self.h = height
+        self.px = bytearray(colour * (width * height))
+
+    def set_px(self, x, y, colour):
+        if 0 <= x < self.w and 0 <= y < self.h:
+            i = (y * self.w + x) * 3
+            self.px[i:i + 3] = bytes(colour)
+
+    def blend_px(self, x, y, colour, alpha):
+        if 0 <= x < self.w and 0 <= y < self.h:
+            i = (y * self.w + x) * 3
+            for k in range(3):
+                self.px[i + k] = int(self.px[i + k] * (1 - alpha) + colour[k] * alpha)
+
+    def fill_rect(self, x0, y0, x1, y1, colour):
+        x0, x1 = max(0, int(x0)), min(self.w, int(x1))
+        y0, y1 = max(0, int(y0)), min(self.h, int(y1))
+        row = bytes(colour) * max(0, x1 - x0)
+        for y in range(y0, y1):
+            i = (y * self.w + x0) * 3
+            self.px[i:i + len(row)] = row
+
+    def fill_ellipse(self, cx, cy, rx, ry, colour):
+        for y in range(int(cy - ry), int(cy + ry) + 1):
+            if not 0 <= y < self.h:
+                continue
+            t = (y - cy) / ry if ry else 0
+            if abs(t) > 1:
+                continue
+            half = rx * math.sqrt(1 - t * t)
+            self.fill_rect(cx - half, y, cx + half, y + 1, colour)
+
+    def fill_circle(self, cx, cy, r, colour):
+        self.fill_ellipse(cx, cy, r, r, colour)
+
+    def fill_polygon(self, points, colour):
+        ys = [p[1] for p in points]
+        for y in range(int(min(ys)), int(max(ys)) + 1):
+            nodes = []
+            n = len(points)
+            for i in range(n):
+                x1, y1 = points[i]
+                x2, y2 = points[(i + 1) % n]
+                if (y1 <= y < y2) or (y2 <= y < y1):
+                    nodes.append(x1 + (y - y1) * (x2 - x1) / (y2 - y1))
+            nodes.sort()
+            for i in range(0, len(nodes) - 1, 2):
+                self.fill_rect(nodes[i], y, nodes[i + 1], y + 1, colour)
+
+    def thick_line(self, x0, y0, x1, y1, width, colour):
+        steps = max(1, int(math.hypot(x1 - x0, y1 - y0)))
+        r = max(1, width // 2)
+        for s in range(steps + 1):
+            t = s / steps
+            self.fill_circle(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, r, colour)
+
+    def rounded_rect(self, x0, y0, x1, y1, r, colour):
+        self.fill_rect(x0 + r, y0, x1 - r, y1, colour)
+        self.fill_rect(x0, y0 + r, x1, y1 - r, colour)
+        for cx, cy in ((x0 + r, y0 + r), (x1 - r, y0 + r),
+                       (x0 + r, y1 - r), (x1 - r, y1 - r)):
+            self.fill_circle(cx, cy, r, colour)
 
 
-def blend(x, y, color, alpha):
-    """Alpha 0..1 over existing pixel."""
-    if 0 <= x < W and 0 <= y < H:
-        i = (y * W + x) * 3
-        a = max(0.0, min(1.0, alpha))
-        buf[i] = int(buf[i] * (1 - a) + color[0] * a)
-        buf[i + 1] = int(buf[i + 1] * (1 - a) + color[1] * a)
-        buf[i + 2] = int(buf[i + 2] * (1 - a) + color[2] * a)
-
-
-def fill_rect(x0, y0, x1, y1, color):
-    for y in range(max(0, y0), min(H, y1)):
-        base = y * W * 3
-        for x in range(max(0, x0), min(W, x1)):
-            i = base + x * 3
-            buf[i], buf[i + 1], buf[i + 2] = color
-
-
-def fill_ellipse(cx, cy, rx, ry, color):
-    for y in range(int(cy - ry), int(cy + ry) + 1):
-        if not (0 <= y < H):
-            continue
-        dy = (y - cy) / ry if ry else 0
-        if abs(dy) > 1:
-            continue
-        dx = rx * math.sqrt(1 - dy * dy)
-        for x in range(int(cx - dx), int(cx + dx) + 1):
-            put(x, y, color)
-
-
-def fill_circle(cx, cy, r, color):
-    fill_ellipse(cx, cy, r, r, color)
-
-
-def rounded_rect(x0, y0, x1, y1, r, color):
-    fill_rect(x0 + r, y0, x1 - r, y1, color)
-    fill_rect(x0, y0 + r, x1, y1 - r, color)
-    for cx, cy in ((x0 + r, y0 + r), (x1 - r, y0 + r),
-                   (x0 + r, y1 - r), (x1 - r, y1 - r)):
-        fill_circle(cx, cy, r, color)
-
-
-def fill_polygon(points, color):
-    """Scanline fill for a simple polygon."""
-    ys = [p[1] for p in points]
-    for y in range(max(0, min(ys)), min(H - 1, max(ys)) + 1):
-        nodes = []
-        n = len(points)
-        for i in range(n):
-            x0, y0 = points[i]
-            x1, y1 = points[(i + 1) % n]
-            if (y0 <= y < y1) or (y1 <= y < y0):
-                nodes.append(x0 + (y - y0) * (x1 - x0) / (y1 - y0))
-        nodes.sort()
-        for i in range(0, len(nodes) - 1, 2):
-            for x in range(int(nodes[i]), int(nodes[i + 1]) + 1):
-                put(x, y, color)
-
-
-def draw_line(x0, y0, x1, y1, color, width=3):
-    steps = max(abs(x1 - x0), abs(y1 - y0), 1)
-    r = max(1, width // 2)
-    for i in range(steps + 1):
-        x = int(x0 + (x1 - x0) * i / steps)
-        y = int(y0 + (y1 - y0) * i / steps)
-        fill_circle(x, y, r, color)
-
-
-def shadow_ellipse(cx, cy, rx, ry, alpha=0.22):
-    for y in range(int(cy - ry), int(cy + ry) + 1):
-        dy = (y - cy) / ry if ry else 0
-        if abs(dy) > 1:
-            continue
-        dx = rx * math.sqrt(1 - dy * dy)
-        for x in range(int(cx - dx), int(cx + dx) + 1):
-            blend(x, y, (70, 45, 25), alpha)
-
-
-def cotton_puff(cx, cy, r):
-    """Fluffy cotton: overlapping circles with a soft grey underside."""
-    fill_ellipse(cx, cy + r // 3, r, int(r * 0.55), (226, 220, 208))
-    for dx, dy, rr in [(-0.55, 0.1, 0.62), (0.0, -0.28, 0.78),
-                       (0.55, 0.08, 0.6), (-0.25, 0.28, 0.55),
-                       (0.3, 0.3, 0.52)]:
-        fill_circle(int(cx + dx * r), int(cy + dy * r), max(3, int(rr * r)), COTTON)
-    fill_circle(int(cx - r * 0.2), int(cy - r * 0.35), max(2, r // 4),
-                (255, 255, 255))
-
-
-# ---------- PNG encoder ----------
-def write_png(path):
-    raw = bytearray()
-    stride = W * 3
-    for y in range(H):
-        raw.append(0)  # filter: none
-        raw.extend(buf[y * stride:(y + 1) * stride])
+def write_png(path, canvas):
+    """Encode the RGB buffer as a PNG using only zlib and struct."""
 
     def chunk(tag, data):
-        c = struct.pack(">I", len(data)) + tag + data
-        c += struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
-        return c
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
 
-    ihdr = struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0)  # 8-bit RGB
+    raw = bytearray()
+    stride = canvas.w * 3
+    for y in range(canvas.h):
+        raw.append(0)  # filter type: none
+        raw.extend(canvas.px[y * stride:(y + 1) * stride])
     png = (b"\x89PNG\r\n\x1a\n"
-           + chunk(b"IHDR", ihdr)
+           + chunk(b"IHDR", struct.pack(">IIBBBBB", canvas.w, canvas.h, 8, 2, 0, 0, 0))
            + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
            + chunk(b"IEND", b""))
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
     Path(path).write_bytes(png)
-    return len(png)
 
 
-# ---------- palette ----------
-WALL_TOP = (250, 238, 214)
-WALL_BOT = (243, 214, 178)
-FLOOR = (196, 144, 96)
-FLOOR_DARK = (172, 122, 78)
-SOFA = (92, 140, 150)
-SOFA_DARK = (70, 112, 122)
-SOFA_LIGHT = (118, 166, 174)
-COTTON = (255, 252, 245)
-CAT = (244, 150, 58)
-CAT_LIGHT = (252, 196, 120)
-CREAM = (255, 238, 210)
-DARK = (52, 40, 34)
+# Palette
+WALL = (238, 226, 205)
+WALL_DARK = (226, 210, 184)
+FLOOR = (176, 132, 92)
+FLOOR_DARK = (150, 108, 72)
+SOFA = (96, 128, 150)
+SOFA_DARK = (72, 100, 122)
+SOFA_LIGHT = (122, 156, 180)
+COTTON = (250, 248, 240)
+COTTON_SHADE = (224, 220, 205)
+ORANGE = (240, 140, 48)
+ORANGE_DARK = (205, 105, 28)
+ORANGE_LIGHT = (252, 180, 96)
+CREAM = (255, 240, 214)
 PINK = (244, 150, 150)
+DARK = (52, 40, 34)
 
 
-def draw():
-    # wall gradient
-    for y in range(0, 620):
-        t = y / 620
-        c = tuple(int(WALL_TOP[i] * (1 - t) + WALL_BOT[i] * t) for i in range(3))
-        fill_rect(0, y, W, y + 1, c)
-    # floor
-    fill_rect(0, 620, W, H, FLOOR)
-    for i, y in enumerate(range(650, H, 42)):
-        fill_rect(0, y, W, y + 3, FLOOR_DARK)
+def draw_room(c):
+    c.fill_rect(0, 0, W, 620, WALL)
+    c.fill_rect(0, 620, W, H, FLOOR)
+    for y in range(620, H, 56):
+        c.fill_rect(0, y, W, y + 3, FLOOR_DARK)
+    c.fill_rect(0, 606, W, 622, WALL_DARK)  # skirting board
 
-    # wall picture (a fish, obviously) + skirting board
-    fill_rect(0, 598, W, 622, (255, 246, 228))
-    rounded_rect(430, 92, 700, 262, 10, (122, 84, 52))
-    fill_rect(448, 110, 682, 244, (214, 238, 240))
-    fill_ellipse(548, 178, 62, 30, (240, 140, 70))       # fish body
-    fill_polygon([(606, 178), (656, 146), (656, 210)], (240, 140, 70))
-    fill_circle(522, 168, 6, DARK)
-    for bx, by in [(478, 140), (492, 122), (640, 128)]:
-        fill_circle(bx, by, 7, (255, 255, 255))
 
-    # rug under sofa and cat
-    shadow_ellipse(560, 812, 520, 78, 0.16)
-    fill_ellipse(560, 800, 520, 82, (178, 92, 84))
-    fill_ellipse(560, 800, 468, 68, (198, 112, 100))
-    fill_ellipse(560, 800, 410, 54, (214, 140, 122))
-    for ang in range(0, 360, 18):
-        x = int(560 + 438 * math.cos(math.radians(ang)))
-        y = int(800 + 61 * math.sin(math.radians(ang)))
-        fill_circle(x, y, 5, (250, 226, 190))
+def draw_details(c):
+    """Rug, soft shadows and a crooked picture: the room tells the story."""
+    # Woven rug under sofa and cat.
+    c.fill_ellipse(590, 800, 520, 92, (196, 96, 84))
+    c.fill_ellipse(590, 800, 478, 78, (214, 128, 104))
+    c.fill_ellipse(590, 800, 420, 62, (226, 158, 128))
+    # Contact shadows (blended ellipses) ground the furniture and cat.
+    for cx, cy, rx, ry in ((445, 738, 360, 34), (945, 832, 165, 28)):
+        for y in range(cy - ry, cy + ry + 1):
+            t = (y - cy) / ry
+            half = rx * math.sqrt(max(0.0, 1 - t * t))
+            for x in range(int(cx - half), int(cx + half)):
+                c.blend_px(x, y, (70, 48, 34), 0.28)
+    # A picture frame knocked crooked on the wall above the sofa.
+    frame = [(300, 108), (560, 82), (578, 252), (318, 278)]
+    c.fill_polygon(frame, (128, 88, 58))
+    inner = [(322, 126), (544, 104), (558, 234), (336, 256)]
+    c.fill_polygon(inner, (205, 226, 232))
+    c.fill_circle(492, 148, 26, (250, 205, 96))          # painted sun
+    c.fill_polygon([(336, 256), (430, 176), (500, 238), (558, 234)],
+                   (128, 172, 120))                       # painted hills
+    # Wall clock, hands at five past chaos.
+    c.fill_circle(880, 165, 66, (128, 88, 58))   # wooden rim
+    c.fill_circle(880, 165, 60, (250, 248, 240))
+    for ang in range(0, 360, 30):
+        x = 880 + 50 * math.cos(math.radians(ang))
+        y = 165 + 50 * math.sin(math.radians(ang))
+        c.fill_circle(x, y, 4, DARK)
+    c.thick_line(880, 165, 880, 122, 6, DARK)
+    c.thick_line(880, 165, 914, 182, 6, DARK)
+    c.fill_circle(880, 165, 7, (196, 96, 84))
 
-    # sofa: back, seat, arms, legs
-    shadow_ellipse(490, 706, 400, 34, 0.25)
-    rounded_rect(150, 300, 820, 560, 48, SOFA_DARK)      # back
-    rounded_rect(175, 325, 795, 545, 40, SOFA)
-    rounded_rect(130, 500, 850, 650, 36, SOFA)           # seat base
-    rounded_rect(185, 485, 470, 575, 28, SOFA_LIGHT)     # left cushion
-    rounded_rect(490, 485, 790, 575, 28, SOFA_LIGHT)     # right cushion
-    rounded_rect(105, 420, 215, 660, 42, SOFA_DARK)      # left arm
-    rounded_rect(765, 420, 875, 660, 42, SOFA_DARK)      # right arm
-    fill_rect(180, 650, 215, 700, (90, 62, 40))
-    fill_rect(770, 650, 805, 700, (90, 62, 40))
 
-    # cushion seams / buttons
-    draw_line(480, 492, 480, 570, SOFA_DARK, 4)
-    for bx in (300, 620):
-        fill_circle(bx, 405, 9, SOFA_DARK)
-        fill_circle(bx - 2, 402, 3, SOFA_LIGHT)
+def draw_sofa(c):
+    # Back, arms and seat: a plain blue-grey sofa, left of centre.
+    c.rounded_rect(120, 300, 760, 640, 46, SOFA_DARK)
+    c.rounded_rect(150, 330, 730, 560, 40, SOFA)
+    c.rounded_rect(105, 470, 245, 700, 42, SOFA)
+    c.rounded_rect(640, 470, 780, 700, 42, SOFA)
+    c.rounded_rect(235, 545, 655, 665, 34, SOFA_LIGHT)
+    c.fill_rect(160, 690, 205, 735, DARK)
+    c.fill_rect(680, 690, 725, 735, DARK)
+    # Backrest seam, cushion buttons and piping lines.
+    c.thick_line(445, 345, 445, 545, 6, SOFA_DARK)
+    for cx in (300, 590):
+        for cy in (410, 480):
+            c.fill_circle(cx, cy, 9, SOFA_DARK)
+            c.fill_circle(cx - 3, cy - 3, 3, SOFA_LIGHT)
+    c.thick_line(250, 560, 640, 560, 5, SOFA)
+    c.thick_line(250, 652, 640, 652, 5, SOFA)
+    c.thick_line(140, 500, 215, 500, 5, SOFA_LIGHT)
+    c.thick_line(675, 500, 750, 500, 5, SOFA_LIGHT)
 
-    # THE damage: big jagged tear on the right cushion, cotton bursting out
-    fill_polygon([(552, 512), (612, 494), (668, 508), (728, 498), (742, 532),
-                  (690, 556), (622, 548), (566, 560), (540, 534)], (52, 80, 88))
-    for px, py, pr in [(592, 518, 30), (648, 508, 38), (704, 522, 28),
-                       (624, 542, 30), (678, 544, 26), (648, 486, 22)]:
-        cotton_puff(px, py, pr)
-    # torn fabric flap hanging over the seat edge
-    fill_polygon([(600, 556), (690, 550), (672, 622), (632, 596), (606, 628)],
-                 SOFA_DARK)
-    fill_polygon([(612, 560), (678, 555), (666, 606), (634, 584), (618, 610)],
-                 SOFA)
-    # claw scratches: pale parallel gouges on left arm and backrest
-    for i in range(4):
-        draw_line(128 + i * 18, 452, 118 + i * 18, 560, (214, 228, 228), 5)
-        draw_line(128 + i * 18, 452, 118 + i * 18, 560, (240, 246, 246), 2)
-    for i in range(3):
-        draw_line(262 + i * 22, 352, 238 + i * 22, 452, (200, 220, 220), 5)
-    # small rip on the left cushion too
-    fill_polygon([(252, 522), (322, 510), (352, 532), (300, 550), (258, 542)],
-                 (58, 88, 96))
-    cotton_puff(300, 526, 24)
-    cotton_puff(332, 538, 17)
-    # loose threads
-    for tx, ty in [(566, 556), (726, 540), (352, 540)]:
-        draw_line(tx, ty, tx + 14, ty + 26, (240, 246, 246), 2)
-        draw_line(tx + 14, ty + 26, tx + 4, ty + 44, (240, 246, 246), 2)
 
-    # cat sitting to the right of the sofa, facing viewer, VERY innocent
-    cx = 985
-    shadow_ellipse(cx, 828, 132, 26, 0.25)
-    # tail curling around the front, striped tip
-    for i in range(46):
-        t = i / 45
-        ang = math.radians(160 - 190 * t)
-        tx = int(cx + 118 * math.cos(ang))
-        ty = int(792 + 34 * math.sin(ang) + 18 * t)
-        fill_circle(tx, ty, 17, CAT if (i // 6) % 2 == 0 else (214, 112, 38))
-    fill_ellipse(cx, 700, 105, 122, CAT)                 # body
-    fill_ellipse(cx, 728, 58, 84, CREAM)                 # belly
-    # haunches + front legs + paws (one paw still dusted with cotton!)
-    fill_ellipse(cx - 84, 768, 42, 52, CAT)
-    fill_ellipse(cx + 84, 768, 42, 52, CAT)
-    rounded_rect(cx - 52, 700, cx - 14, 812, 17, CAT)
-    rounded_rect(cx + 14, 700, cx + 52, 812, 17, CAT)
-    fill_ellipse(cx - 34, 818, 30, 17, CAT_LIGHT)
-    fill_ellipse(cx + 34, 818, 30, 17, CAT_LIGHT)
-    for px in (cx - 44, cx - 34, cx - 24, cx + 24, cx + 34, cx + 44):
-        draw_line(px, 810, px, 826, (190, 96, 34), 3)
-    cotton_puff(cx + 62, 806, 15)                        # evidence on the paw
-    # ears with pink inners, slightly flattened (guilty? no. innocent.)
-    fill_polygon([(cx - 88, 512), (cx - 76, 428), (cx - 18, 478)], CAT)
-    fill_polygon([(cx + 88, 512), (cx + 76, 428), (cx + 18, 478)], CAT)
-    fill_polygon([(cx - 74, 500), (cx - 68, 452), (cx - 36, 482)], PINK)
-    fill_polygon([(cx + 74, 500), (cx + 68, 452), (cx + 36, 482)], PINK)
-    fill_circle(cx, 548, 94, CAT)                        # head
-    fill_ellipse(cx, 584, 52, 38, CREAM)                 # muzzle
-    # forehead + cheek stripes
-    for sx in (-30, 0, 30):
-        draw_line(cx + sx, 464, cx + sx, 494, (214, 112, 38), 8)
-    for sx, sy in [(-86, 548), (-82, 578), (86, 548), (82, 578)]:
-        draw_line(cx + sx, sy, cx + sx - (18 if sx < 0 else -18), sy + 6,
-                  (214, 112, 38), 7)
-    # huge eyes gazing up and away from the sofa: who, me?
-    for ex in (cx - 38, cx + 38):
-        fill_ellipse(ex, 540, 20, 26, (255, 255, 255))
-        fill_ellipse(ex + 6, 530, 12, 16, (96, 150, 70))  # green iris, up-right
-        fill_ellipse(ex + 7, 530, 6, 11, DARK)
-        fill_circle(ex + 3, 522, 4, (255, 255, 255))
-        fill_circle(ex + 11, 538, 2, (255, 255, 255))
-    # raised brows, tiny nose, small 'o' mouth, blush
-    draw_line(cx - 58, 500, cx - 24, 492, (170, 84, 28), 5)
-    draw_line(cx + 24, 492, cx + 58, 500, (170, 84, 28), 5)
-    fill_polygon([(cx - 10, 568), (cx + 10, 568), (cx, 580)], (232, 110, 120))
-    fill_ellipse(cx, 598, 11, 9, DARK)
-    fill_ellipse(cx, 600, 7, 6, (168, 80, 84))
-    for bx in (cx - 66, cx + 66):
-        for y in range(578, 600):
-            for x in range(bx - 18, bx + 19):
-                if ((x - bx) / 18) ** 2 + ((y - 589) / 11) ** 2 <= 1:
-                    blend(x, y, (248, 160, 140), 0.45)
-    # whiskers
-    for wy, tilt in [(574, -10), (588, 0), (602, 12)]:
-        draw_line(cx - 44, wy, cx - 118, wy + tilt, (255, 250, 240), 3)
-        draw_line(cx + 44, wy, cx + 118, wy + tilt, (255, 250, 240), 3)
-    # one cotton tuft stuck on top of the head. Definitely not evidence.
-    cotton_puff(cx + 30, 452, 17)
+def cotton_puff(c, cx, cy, r, rng):
+    """One fluffy ball of stuffing: overlapping shaded circles."""
+    for _ in range(9):
+        ox = rng.uniform(-r * 0.55, r * 0.55)
+        oy = rng.uniform(-r * 0.4, r * 0.4)
+        rr = rng.uniform(r * 0.45, r * 0.75)
+        c.fill_circle(cx + ox, cy + oy + 3, rr, COTTON_SHADE)
+    for _ in range(9):
+        ox = rng.uniform(-r * 0.55, r * 0.55)
+        oy = rng.uniform(-r * 0.45, r * 0.3)
+        rr = rng.uniform(r * 0.4, r * 0.7)
+        c.fill_circle(cx + ox, cy + oy, rr, COTTON)
+    c.fill_circle(cx - r * 0.2, cy - r * 0.25, r * 0.32, (255, 255, 252))
 
-    # cotton EVERYWHERE: trail from sofa tear across rug to the cat
-    trail = [(640, 668, 30), (560, 700, 24), (700, 716, 34), (470, 736, 20),
-             (790, 752, 26), (380, 706, 18), (860, 724, 20), (300, 762, 26),
-             (620, 792, 22), (210, 716, 20), (520, 828, 28), (740, 828, 20),
-             (160, 800, 24), (900, 800, 16), (420, 806, 17), (660, 640, 18)]
-    for px, py, pr in trail:
-        cotton_puff(px, py, pr)
-    for _ in range(22):                                  # small stray bits
-        x = random.randint(120, 940)
-        y = random.randint(650, 862)
-        cotton_puff(x, y, random.randint(6, 13))
-    # a few tufts still floating in the air
-    for px, py, pr in [(520, 430, 13), (760, 392, 11), (880, 470, 12),
-                       (360, 452, 10)]:
-        cotton_puff(px, py, pr)
+
+def draw_damage(c):
+    """The evidence: a torn seat cushion, stuffing everywhere, claw marks."""
+    rng = random.Random(11)
+    # Jagged tear across the seat cushion.
+    tear = [(330, 575), (405, 552), (455, 592), (530, 560), (590, 600),
+            (545, 632), (470, 612), (415, 640), (355, 618), (318, 600)]
+    c.fill_polygon(tear, (58, 74, 90))
+    inner = [(355, 588), (420, 570), (465, 600), (530, 578), (565, 602),
+             (520, 620), (455, 604), (410, 624), (368, 608)]
+    c.fill_polygon(inner, COTTON_SHADE)
+    # Stuffing bursting out of the tear and spilling over the seat edge.
+    for cx, cy, r in ((390, 585, 52), (470, 575, 64), (545, 592, 48),
+                      (440, 622, 46), (520, 630, 40), (365, 625, 34),
+                      (475, 660, 36), (410, 672, 28)):
+        cotton_puff(c, cx, cy, r, rng)
+    # A second, smaller rip on the right armrest, facing the cat.
+    c.fill_polygon([(655, 520), (715, 505), (745, 545), (700, 575),
+                    (660, 560)], (58, 74, 90))
+    cotton_puff(c, 700, 540, 38, rng)
+    cotton_puff(c, 735, 565, 26, rng)
+    # Claw scratches: pale triple lines on the backrest and armrest.
+    for base_x, base_y, dx, dy in ((250, 380, 55, 95), (560, 365, 48, 88),
+                                   (165, 520, 42, 78), (668, 600, 40, 62)):
+        for k in range(3):
+            c.thick_line(base_x + k * 17, base_y, base_x + dx + k * 17,
+                         base_y + dy, 5, (196, 216, 228))
+            c.thick_line(base_x + k * 17 + 3, base_y + 4,
+                         base_x + dx + k * 17 + 3, base_y + dy + 4, 2,
+                         SOFA_DARK)
+    # Loose threads hanging from the tear.
+    for x0, y0, x1, y1 in ((380, 620, 365, 685), (500, 625, 520, 695),
+                           (700, 575, 690, 640)):
+        c.thick_line(x0, y0, (x0 + x1) // 2 + 12, (y0 + y1) // 2, 3,
+                     COTTON_SHADE)
+        c.thick_line((x0 + x1) // 2 + 12, (y0 + y1) // 2, x1, y1, 3,
+                     COTTON_SHADE)
+    # Stuffing scattered all over the floor, trailing toward the cat.
+    scattered = ((250, 790, 34), (355, 825, 42), (470, 780, 30),
+                 (565, 835, 46), (660, 790, 32), (745, 840, 38),
+                 (180, 855, 28), (430, 865, 30), (620, 870, 26),
+                 (805, 775, 24), (315, 745, 22), (705, 725, 20))
+    for cx, cy, r in scattered:
+        cotton_puff(c, cx, cy, r, rng)
+    for _ in range(46):  # stray wisps
+        x = rng.uniform(140, 880)
+        y = rng.uniform(715, 885)
+        c.fill_ellipse(x, y, rng.uniform(6, 15), rng.uniform(3, 6), COTTON)
+
+
+def draw_cat(c):
+    """Sitting orange cat on the right, facing the viewer, looking innocent."""
+    rng = random.Random(23)
+    # Tail curling around the right side, tip resting by the front paw.
+    tail = [(1055, 760), (1105, 700), (1118, 610), (1102, 535)]
+    for i in range(len(tail) - 1):
+        c.thick_line(tail[i][0], tail[i][1], tail[i + 1][0], tail[i + 1][1],
+                     52, ORANGE)
+    for x, y in ((1112, 650), (1114, 585)):  # tail stripes
+        c.thick_line(x - 24, y, x + 24, y - 8, 13, ORANGE_DARK)
+    c.fill_circle(1055, 762, 27, ORANGE_LIGHT)  # pale tail tip
+    # Body and cream belly.
+    c.fill_ellipse(940, 660, 150, 165, ORANGE)
+    c.fill_ellipse(940, 705, 86, 108, CREAM)
+    for x, y, dx in ((822, 610, 44), (818, 665, 40), (1058, 610, -44),
+                     (1062, 665, -40)):  # flank stripes
+        c.thick_line(x, y, x + dx, y + 14, 12, ORANGE_DARK)
+    # Ears with pink inners, then the round head over their bases.
+    c.fill_polygon([(845, 385), (828, 252), (928, 328)], ORANGE)
+    c.fill_polygon([(1035, 385), (1052, 252), (952, 328)], ORANGE)
+    c.fill_polygon([(858, 360), (850, 292), (902, 332)], PINK)
+    c.fill_polygon([(1022, 360), (1030, 292), (978, 332)], PINK)
+    c.fill_circle(940, 432, 128, ORANGE)
+    c.fill_ellipse(940, 500, 66, 46, CREAM)  # muzzle
+    # Forehead tabby stripes.
+    for x in (902, 940, 978):
+        c.thick_line(x, 322, x + (x - 940) // 4, 366, 11, ORANGE_DARK)
+    for x, y, dx in ((828, 455, 38), (1052, 455, -38)):  # cheek stripes
+        c.thick_line(x, y, x + dx, y + 8, 9, ORANGE_DARK)
+    # Huge round innocent eyes, glancing up and away from the sofa.
+    for cx in (892, 988):
+        c.fill_ellipse(cx, 432, 30, 36, (255, 255, 255))
+        c.fill_ellipse(cx + 7, 424, 19, 25, DARK)
+        c.fill_circle(cx + 13, 412, 7, (255, 255, 255))
+        c.fill_circle(cx - 2, 438, 4, (255, 255, 255))
+    # Raised worried brows sell the innocence.
+    c.thick_line(862, 382, 918, 368, 8, ORANGE_DARK)
+    c.thick_line(1018, 382, 962, 368, 8, ORANGE_DARK)
+    # Pink nose and a small, very innocent mouth.
+    c.fill_polygon([(926, 480), (954, 480), (940, 497)], (232, 110, 120))
+    c.thick_line(940, 497, 940, 508, 4, DARK)
+    c.thick_line(940, 508, 922, 518, 4, DARK)
+    c.thick_line(940, 508, 958, 518, 4, DARK)
+    c.fill_ellipse(852, 492, 26, 15, (250, 178, 140))   # blush
+    c.fill_ellipse(1028, 492, 26, 15, (250, 178, 140))
+    # Whiskers.
+    for side in (-1, 1):
+        for dy, lift in ((-14, -16), (0, 0), (14, 18)):
+            c.thick_line(940 + side * 52, 492 + dy,
+                         940 + side * 168, 492 + dy + lift, 3,
+                         (255, 252, 244))
+    # Front legs and paws, toes suggested with short lines.
+    c.rounded_rect(852, 690, 918, 805, 30, ORANGE)
+    c.rounded_rect(962, 690, 1028, 805, 30, ORANGE)
+    c.fill_ellipse(882, 808, 58, 32, ORANGE_LIGHT)
+    c.fill_ellipse(998, 808, 58, 32, ORANGE_LIGHT)
+    for cx in (882, 998):
+        for dx in (-20, 0, 20):
+            c.thick_line(cx + dx, 792, cx + dx, 818, 4, ORANGE_DARK)
+    # The giveaway: stuffing stuck to one ear and one paw.
+    cotton_puff(c, 848, 300, 26, rng)
+    cotton_puff(c, 1006, 792, 24, rng)
 
 
 def main():
-    draw()
+    random.seed(7)
+    canvas = Canvas(W, H, WALL)
+    draw_room(canvas)
+    draw_details(canvas)
+    draw_sofa(canvas)
+    draw_damage(canvas)
+    draw_cat(canvas)
     out_dir = Path(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output"))
-    out = out_dir / "entry.png"
-    size = write_png(out)
-    print(f"wrote {out} ({W}x{H}, {size} bytes)")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    write_png(out_dir / "entry.png", canvas)
 
 
 if __name__ == "__main__":
